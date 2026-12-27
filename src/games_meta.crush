@@ -1,0 +1,275 @@
+// games_meta.crush -- deterministic game-logic helpers for Crush.
+//
+//   import games_meta { gm_rng_next, gm_spawn_pattern, gm_height,
+//                       gm_lod_tile_count }
+//
+// Brick 1 of the native-path plan (2026-12-26): Crush decides, the
+// host paints. This library is the "decides" half that MuseRunner,
+// LaneRunner and terrain.crush each prototyped inline, generalized
+// into one pure, zero-grant capsule:
+//
+//   - seeded LCG with explicit state in/out (no hidden globals),
+//   - spawn patterns as flat int lists (LaneRunner state style),
+//   - fixed-point (milli) helpers,
+//   - value-noise fbm heightfield (terrain.crush, seeded),
+//   - CD-LOD tile count / level selection.
+//
+// Everything is integer arithmetic, so results are bit-identical on
+// crush 0.13.0 and 0.15.5. Capabilities: none. No io, no fs, no
+// process; the demo CLI uses only ambient sys.args.
+//
+// Conventions:
+//   - RNG state is a plain int in [0, 2147483648). Thread it
+//     yourself: state = gm_rng_next(state).
+//   - Heights and noise values are ints in [0, 10000].
+//   - Fixed-point values are milli-units: 1000 == 1.0.
+//   - Invalid parameters return a documented sentinel (empty list,
+//     0 or -1) instead of throwing, so a host loop never dies here.
+
+// ---------------------------------------------------------------- RNG
+
+// Positive modulo: result in [0, m) for m > 0, whatever sign a has.
+pub fn gm_mod_pos(a, m) {
+    if m <= 0 { return 0 }
+    let r = a % m
+    if r < 0 { r = r + m }
+    return r
+}
+
+// One LCG step (the MuseRunner generator, glibc constants):
+//   next = (state * 1103515245 + 12345) % 2147483648
+// State is normalized first, so any int seed works. The product
+// stays under 2^63, so no overflow on Crush's 64-bit ints.
+pub fn gm_rng_next(state) {
+    let s = gm_mod_pos(state, 2147483648)
+    return (s * 1103515245 + 12345) % 2147483648
+}
+
+// Advance once and draw a value in [0, n).
+// Returns [new_state, value]; value is -1 when n <= 0 (state still
+// advances, so callers threading state stay in sync).
+// Draws use state / 1024: LCG low bits are weak (parity strictly
+// alternates), so a bare state % 2 would be constant on every
+// second draw. For exact MuseRunner reproduction use gm_rng_kinds.
+pub fn gm_rng_range(state, n) {
+    let s = gm_rng_next(state)
+    if n <= 0 { return [s, 0 - 1] }
+    return [s, (s / 1024) % n]
+}
+
+// count obstacle kinds in [0, kinds), one LCG step each, kind =
+// state % kinds. This reproduces MuseRunner's spawn pattern
+// exactly: gm_rng_kinds(20261224, 64, 3) is the sequence its host
+// embeds. Empty list when count <= 0 or kinds <= 0.
+pub fn gm_rng_kinds(seed, count, kinds) {
+    let out = []
+    if count <= 0 || kinds <= 0 { return out }
+    let s = seed
+    let i = 0
+    while i < count {
+        s = gm_rng_next(s)
+        out = out + [s % kinds]
+        i = i + 1
+    }
+    return out
+}
+
+// count spawns as a flat int list [lane0, kind0, lane1, kind1, ...]
+// (stride 2, LaneRunner state-list style, so a host can marshal it
+// as plain ints). Two LCG steps per spawn: lane draw, then kind
+// draw, both via gm_rng_range so power-of-two lane/kind counts do
+// not degenerate. Empty list on invalid parameters.
+pub fn gm_spawn_pattern(seed, count, lanes, kinds) {
+    let out = []
+    if count <= 0 || lanes <= 0 || kinds <= 0 { return out }
+    let s = seed
+    let i = 0
+    while i < count {
+        let draw_lane = gm_rng_range(s, lanes)
+        s = draw_lane[0]
+        let draw_kind = gm_rng_range(s, kinds)
+        s = draw_kind[0]
+        out = out + [draw_lane[1], draw_kind[1]]
+        i = i + 1
+    }
+    return out
+}
+
+// ------------------------------------------------------- fixed point
+
+pub fn gm_clamp(v, lo, hi) {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// Milli fixed point: 1000 == 1.0.
+pub fn gm_fp_from_int(n) {
+    return n * 1000
+}
+
+pub fn gm_fp_to_int(v) {
+    return v / 1000
+}
+
+pub fn gm_fp_mul(a, b) {
+    return a * b / 1000
+}
+
+// a / b in milli units; 0 when b == 0.
+pub fn gm_fp_div(a, b) {
+    if b == 0 { return 0 }
+    return a * 1000 / b
+}
+
+// Linear interpolation, t in milli units clamped to [0, 1000].
+pub fn gm_fp_lerp(a, b, t) {
+    let tt = gm_clamp(t, 0, 1000)
+    return a + (b - a) * tt / 1000
+}
+
+// Smoothstep of t in milli units, result in milli units.
+// (terrain.crush's smooth(), generalized and clamped.)
+pub fn gm_smoothstep_milli(t) {
+    let tt = gm_clamp(t, 0, 1000)
+    return tt * tt * (3000 - 2 * tt) / 1000000
+}
+
+// ------------------------------------------------------------ noise
+
+// Lattice hash in [0, 10000]. Seed 0 reproduces terrain.crush
+// exactly; other seeds shift the lattice. Negative coordinates and
+// seeds are normalized, so the field extends past the origin.
+pub fn gm_hash2(x, y, seed) {
+    let n = gm_mod_pos(x * 73 + y * 149 + x * y * 31 + seed * 101, 251)
+    n = (n * 167 + 89) % 251
+    n = (n * 167 + 89) % 251
+    return n * 40
+}
+
+// Floor division for b > 0 (Crush / truncates toward zero, which
+// would put negative coordinates in the wrong lattice cell).
+fn floor_div(a, b) {
+    let q = a / b
+    if a % b != 0 && a < 0 { q = q - 1 }
+    return q
+}
+
+// Smooth value noise at (x, y) with lattice spacing `scale` world
+// units, in [0, 10000]. Returns 0 when scale <= 0.
+pub fn gm_noise2(x, y, scale, seed) {
+    if scale <= 0 { return 0 }
+    let gx = floor_div(x, scale)
+    let gy = floor_div(y, scale)
+    let fx = gm_mod_pos(x, scale) * 1000 / scale
+    let fy = gm_mod_pos(y, scale) * 1000 / scale
+    let a = gm_hash2(gx, gy, seed)
+    let b = gm_hash2(gx + 1, gy, seed)
+    let c = gm_hash2(gx, gy + 1, seed)
+    let d = gm_hash2(gx + 1, gy + 1, seed)
+    let sx = gm_smoothstep_milli(fx)
+    let sy = gm_smoothstep_milli(fy)
+    let top = a + (b - a) * sx / 1000
+    let bot = c + (d - c) * sx / 1000
+    return top + (bot - top) * sy / 1000
+}
+
+// Fractal Brownian motion: `octaves` value-noise layers, lattice
+// scale quartering from 64 (64, 16, 4, 1, 1, ...) and weight
+// quartering with it, normalized to [0, 10000]. octaves is clamped
+// to [1, 8]; returns 0 when octaves <= 0.
+pub fn gm_fbm(x, y, seed, octaves) {
+    if octaves <= 0 { return 0 }
+    let oct = gm_clamp(octaves, 1, 8)
+    let scale = 64
+    let weight = 1
+    let i = 1
+    while i < oct {
+        weight = weight * 4
+        i = i + 1
+    }
+    let acc = 0
+    let total = 0
+    let w = weight
+    i = 0
+    while i < oct {
+        let s = scale
+        if s < 1 { s = 1 }
+        acc = acc + gm_noise2(x, y, s, seed) * w
+        total = total + w
+        scale = scale / 4
+        w = w / 4
+        if w < 1 { w = 1 }
+        i = i + 1
+    }
+    return acc / total
+}
+
+// The terrain.crush heightfield preset: octaves at scales 64/16/4
+// with weights 8/2/1, in [0, 10000]. Seed 0 reproduces the
+// original proof (height(0,0)=5720, height(128,128)=7021,
+// height(512,256)=7574). Prefer gm_fbm for new work; this pins the
+// proven shape.
+pub fn gm_height(x, y, seed) {
+    let h = gm_noise2(x, y, 64, seed) * 8 + gm_noise2(x, y, 16, seed) * 2 + gm_noise2(x, y, 4, seed)
+    return h / 11
+}
+
+// ------------------------------------------------------------ CD-LOD
+
+fn pow2(n) {
+    let r = 1
+    let i = 0
+    while i < n {
+        r = r * 2
+        i = i + 1
+    }
+    return r
+}
+
+// Tiles in a CD-LOD clipmap-style selection: a 2x2 finest core
+// plus a 12-tile ring per coarser level, finest tile size
+// world / 2^levels, rings doubling until they cover the world.
+// gm_lod_tile_count(1024, 6) == 76 (terrain.crush). More levels
+// means a finer core, so the count keeps growing until the rings
+// cover the world. Returns 0 on invalid parameters.
+pub fn gm_lod_tile_count(world, levels) {
+    if world <= 0 || levels <= 0 { return 0 }
+    let scale = world / pow2(levels)
+    if scale < 1 { scale = 1 }
+    let tiles = 4
+    let i = 0
+    while i < levels && scale < world {
+        tiles = tiles + 12
+        scale = scale * 2
+        i = i + 1
+    }
+    return tiles
+}
+
+// Tile size at a LOD level: level 0 is finest
+// (world / 2^levels), each higher level doubles, clamped to the
+// coarsest level. Returns 0 on invalid parameters.
+pub fn gm_lod_tile_size(world, levels, level) {
+    if world <= 0 || levels <= 0 { return 0 }
+    let lv = gm_clamp(level, 0, levels - 1)
+    let size = world / pow2(levels - lv)
+    if size < 1 { size = 1 }
+    return size
+}
+
+// LOD level for a viewer distance: level 0 inside base_range,
+// doubling range per level, clamped to levels - 1. Negative
+// distances count as 0. Returns -1 on invalid parameters.
+pub fn gm_lod_level_for_distance(dist, base_range, levels) {
+    if base_range <= 0 || levels <= 0 { return 0 - 1 }
+    let d = dist
+    if d < 0 { d = 0 }
+    let level = 0
+    let range = base_range
+    while d >= range && level < levels - 1 {
+        level = level + 1
+        range = range * 2
+    }
+    return level
+}

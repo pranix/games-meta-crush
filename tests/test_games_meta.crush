@@ -1,0 +1,163 @@
+// test_games_meta.crush -- golden and determinism tests.
+// Plain harness (no crush-test dependency): counts checks, prints
+// one FAIL line per failure, exits 1 if any check failed.
+// Goldens were computed independently (Python) from the documented
+// algorithms, not captured from this implementation.
+
+import games_meta { gm_mod_pos, gm_rng_next, gm_rng_range, gm_rng_kinds, gm_spawn_pattern, gm_clamp, gm_fp_from_int, gm_fp_to_int, gm_fp_mul, gm_fp_div, gm_fp_lerp, gm_smoothstep_milli, gm_hash2, gm_noise2, gm_fbm, gm_height, gm_lod_tile_count, gm_lod_tile_size, gm_lod_level_for_distance }
+
+// state is [checks, failures], mutated in place.
+fn check(state, cond, msg) {
+    state[0] = state[0] + 1
+    if !cond {
+        state[1] = state[1] + 1
+        print("FAIL: " + msg)
+    }
+    return
+}
+
+fn check_eq(state, got, want, msg) {
+    state[0] = state[0] + 1
+    if got != want {
+        state[1] = state[1] + 1
+        print("FAIL: " + msg + " (got " + got + ", want " + want + ")")
+    }
+    return
+}
+
+fn check_list(state, got, want, msg) {
+    state[0] = state[0] + 1
+    let ok = len(got) == len(want)
+    let i = 0
+    while ok && i < len(want) {
+        if got[i] != want[i] { ok = false }
+        i = i + 1
+    }
+    if !ok {
+        state[1] = state[1] + 1
+        print("FAIL: " + msg + " (got " + got + ", want " + want + ")")
+    }
+    return
+}
+
+fn main() {
+    let st = [0, 0]
+
+    // RNG: exact LCG steps and MuseRunner sequence.
+    check_eq(st, gm_rng_next(0), 12345, "rng_next(0)")
+    check_eq(st, gm_rng_next(20261224), 615547265, "rng_next(MuseRunner seed)")
+    check_eq(st, gm_rng_next(0 - 1), gm_rng_next(2147483647), "negative state normalized")
+    check_list(st, gm_rng_kinds(20261224, 16, 3), [2, 1, 2, 1, 1, 1, 2, 0, 2, 0, 2, 1, 0, 2, 2, 1], "MuseRunner kinds golden")
+    check_list(st, gm_rng_kinds(42, 8, 3), [0, 2, 2, 1, 1, 0, 2, 0], "seed 42 kinds golden")
+    check_list(st, gm_rng_kinds(20261224, 16, 3), gm_rng_kinds(20261224, 16, 3), "same seed, same kinds")
+    check(st, gm_rng_kinds(1, 16, 3) != gm_rng_kinds(2, 16, 3), "different seed, different kinds")
+    check_eq(st, len(gm_rng_kinds(1, 0, 3)), 0, "zero count is empty")
+    check_eq(st, len(gm_rng_kinds(1, 4, 0)), 0, "zero kinds is empty")
+
+    // rng_range: state threading and bounds, incl. power of two.
+    let draw = gm_rng_range(20261224, 3)
+    check_eq(st, draw[0], 615547265, "rng_range advances state")
+    check(st, draw[1] >= 0 && draw[1] < 3, "rng_range value in bounds")
+    check_eq(st, gm_rng_range(7, 0)[1], 0 - 1, "rng_range n=0 sentinel")
+    let s = 99
+    let seen0 = false
+    let seen1 = false
+    let i = 0
+    while i < 64 {
+        let d = gm_rng_range(s, 2)
+        s = d[0]
+        if d[1] == 0 { seen0 = true }
+        if d[1] == 1 { seen1 = true }
+        i = i + 1
+    }
+    check(st, seen0 && seen1, "rng_range(2) does not degenerate to one value")
+
+    // Spawn pattern: golden, shape, bounds, determinism.
+    check_list(st, gm_spawn_pattern(20261224, 8, 3, 2), [1, 0, 2, 1, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1], "spawn pattern golden")
+    check_list(st, gm_spawn_pattern(42, 8, 3, 2), [1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1], "spawn pattern seed 42 golden")
+    let pat = gm_spawn_pattern(7, 200, 3, 2)
+    check_eq(st, len(pat), 400, "spawn pattern flat stride 2")
+    let in_bounds = true
+    i = 0
+    while i < 200 {
+        if pat[i * 2] < 0 || pat[i * 2] > 2 { in_bounds = false }
+        if pat[i * 2 + 1] < 0 || pat[i * 2 + 1] > 1 { in_bounds = false }
+        i = i + 1
+    }
+    check(st, in_bounds, "spawn lanes/kinds in bounds over 200 spawns")
+    check_eq(st, len(gm_spawn_pattern(1, 4, 0, 2)), 0, "zero lanes is empty")
+
+    // Fixed point and clamp.
+    check_eq(st, gm_clamp(5, 0, 3), 3, "clamp high")
+    check_eq(st, gm_clamp(0 - 5, 0, 3), 0, "clamp low")
+    check_eq(st, gm_fp_from_int(3), 3000, "fp from int")
+    check_eq(st, gm_fp_to_int(3500), 3, "fp to int truncates")
+    check_eq(st, gm_fp_mul(1500, 2000), 3000, "fp mul 1.5*2.0")
+    check_eq(st, gm_fp_div(3000, 2000), 1500, "fp div 3.0/2.0")
+    check_eq(st, gm_fp_div(3000, 0), 0, "fp div by zero")
+    check_eq(st, gm_fp_lerp(0, 10000, 250), 2500, "fp lerp quarter")
+    check_eq(st, gm_fp_lerp(0, 10000, 5000), 10000, "fp lerp t clamped")
+    check_eq(st, gm_smoothstep_milli(0), 0, "smoothstep 0")
+    check_eq(st, gm_smoothstep_milli(500), 500, "smoothstep midpoint")
+    check_eq(st, gm_smoothstep_milli(1000), 1000, "smoothstep 1")
+    check_eq(st, gm_mod_pos(0 - 1, 251), 250, "mod_pos negative")
+
+    // Noise / heightfield: terrain.crush goldens at seed 0.
+    check_eq(st, gm_hash2(0, 0, 0), 5720, "hash2 origin")
+    check_eq(st, gm_hash2(3, 5, 0), 9840, "hash2(3,5)")
+    check_eq(st, gm_hash2(3, 5, 7), 8520, "hash2 seeded")
+    check_eq(st, gm_height(0, 0, 0), 5720, "terrain height origin")
+    check_eq(st, gm_height(128, 128, 0), 7021, "terrain height (128,128)")
+    check_eq(st, gm_height(512, 256, 0), 7574, "terrain height (512,256)")
+    check_eq(st, gm_height(10, 20, 0), 5506, "height (10,20)")
+    check_eq(st, gm_height(0 - 5, 0 - 7, 0), 5614, "height negative coords")
+    check_eq(st, gm_height(128, 128, 7), 7527, "height seeded")
+    check_eq(st, gm_noise2(10, 20, 0, 0), 0, "noise scale 0 sentinel")
+    check_eq(st, gm_fbm(128, 128, 0, 3), 7255, "fbm 3 octaves golden")
+    check_eq(st, gm_fbm(0, 0, 0, 1), 5720, "fbm 1 octave is base noise")
+    check_eq(st, gm_fbm(10, 20, 7, 4), 4146, "fbm 4 octaves seeded golden")
+    check_eq(st, gm_fbm(0, 0, 0, 0), 0, "fbm 0 octaves sentinel")
+    let heights_ok = true
+    let gy = 0 - 3
+    while gy < 8 {
+        let gx = 0 - 3
+        while gx < 8 {
+            let h = gm_height(gx * 37, gy * 53, 7)
+            let f = gm_fbm(gx * 37, gy * 53, 0 - 3, 5)
+            if h < 0 || h > 10000 { heights_ok = false }
+            if f < 0 || f > 10000 { heights_ok = false }
+            gx = gx + 1
+        }
+        gy = gy + 1
+    }
+    check(st, heights_ok, "height/fbm within [0,10000] incl. negative coords/seeds")
+    check_eq(st, gm_height(64, 64, 5), gm_height(64, 64, 5), "height deterministic")
+
+    // CD-LOD.
+    check_eq(st, gm_lod_tile_count(1024, 6), 76, "tiles 1024/6 (terrain.crush)")
+    check_eq(st, gm_lod_tile_count(1024, 1), 16, "tiles 1024/1")
+    check_eq(st, gm_lod_tile_count(1024, 10), 124, "tiles 1024/10 finer core")
+    check_eq(st, gm_lod_tile_count(256, 4), 52, "tiles 256/4")
+    check_eq(st, gm_lod_tile_count(64, 6), 76, "tiles 64/6 scale invariant")
+    check_eq(st, gm_lod_tile_count(0, 6), 0, "tiles world 0 sentinel")
+    check_eq(st, gm_lod_tile_count(1024, 0), 0, "tiles levels 0 sentinel")
+    check_eq(st, gm_lod_tile_size(1024, 6, 0), 16, "finest tile size")
+    check_eq(st, gm_lod_tile_size(1024, 6, 5), 512, "coarsest tile size")
+    check_eq(st, gm_lod_tile_size(1024, 6, 99), 512, "tile size level clamped")
+    check_eq(st, gm_lod_level_for_distance(0, 64, 6), 0, "lod level at viewer")
+    check_eq(st, gm_lod_level_for_distance(63, 64, 6), 0, "lod level inside base range")
+    check_eq(st, gm_lod_level_for_distance(64, 64, 6), 1, "lod level at base range edge")
+    check_eq(st, gm_lod_level_for_distance(100, 64, 6), 1, "lod level 100")
+    check_eq(st, gm_lod_level_for_distance(1000, 64, 6), 4, "lod level 1000")
+    check_eq(st, gm_lod_level_for_distance(100000, 64, 6), 5, "lod level clamped to coarsest")
+    check_eq(st, gm_lod_level_for_distance(0 - 5, 64, 6), 0, "lod negative distance")
+    check_eq(st, gm_lod_level_for_distance(10, 0, 6), 0 - 1, "lod invalid base range")
+
+    print("games-meta tests: " + st[0] + " checks, " + st[1] + " failures")
+    if st[1] > 0 {
+        sys.exit(1)
+        return
+    }
+    print("ALL GAMES-META TESTS PASSED")
+    return
+}

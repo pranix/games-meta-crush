@@ -1,0 +1,11 @@
+[capsule]
+name        = "games-meta"
+version     = "0.1.0"
+description = "Deterministic game-logic helpers for Crush programs: seeded LCG RNG with explicit state, spawn patterns, fixed-point math, value-noise fbm heightfields, and CD-LOD tile selection. Pure integer arithmetic, zero capabilities."
+entry       = "src/games_meta.crush"
+language    = "crush"
+category    = "library"
+
+[capabilities]
+required = []
+optional = []

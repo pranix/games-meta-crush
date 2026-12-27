@@ -1,0 +1,102 @@
+// cli.crush -- games-meta demo: one deterministic sample of each
+// piece, so the library is runnable end to end with zero grants.
+//
+// Usage:
+//   cli.crush [SEED]     demo with SEED (default 20261224, the
+//                        MuseRunner seed; negative seeds allowed)
+//   cli.crush --help
+//
+// Exit 0 on success, 1 on a usage error. Capabilities: none
+// (sys.args is ambient). The heightmap is 48x10 samples, sized to finish inside the
+// default 1M instruction quota on both 0.13.0 and 0.15.5
+// (64x20 busts it); pass --max-steps 50000000 to enlarge it.
+
+import games_meta { gm_rng_kinds, gm_spawn_pattern, gm_height, gm_lod_tile_count, gm_lod_tile_size, gm_lod_level_for_distance }
+
+fn usage() {
+    return "usage: cli.crush [SEED]"
+}
+
+fn fail(msg) {
+    print(msg)
+    sys.exit(1)
+    return
+}
+
+// Integer (optionally negative) as [true, value], or [false, 0]
+// when not all digits. (No null return: 0.13.0 will not compare
+// optional<int> against null.)
+fn parse_seed(s) {
+    if s == "" { return [false, 0] }
+    let i = 0
+    let neg = false
+    if str.char_at(s, 0) == "-" {
+        neg = true
+        i = 1
+        if str.char_at(s, 1) == "" { return [false, 0] }
+    }
+    let n = 0
+    while str.char_at(s, i) != "" {
+        let c = conv.ord(str.char_at(s, i))
+        if c < 48 || c > 57 { return [false, 0] }
+        n = n * 10 + (c - 48)
+        i = i + 1
+    }
+    if neg { n = 0 - n }
+    return [true, n]
+}
+
+fn join_ints(values) {
+    let out = ""
+    let i = 0
+    while i < len(values) {
+        if i > 0 { out = out + " " }
+        out = out + values[i]
+        i = i + 1
+    }
+    return out
+}
+
+fn main() {
+    let args = sys.args()
+    let seed = 20261224
+    if len(args) > 1 {
+        fail("error: cli.crush takes at most one SEED argument")
+        return
+    }
+    if len(args) == 1 {
+        if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+            print(usage())
+            return
+        }
+        let parsed = parse_seed(args[0])
+        if !parsed[0] {
+            fail("error: seed must be an integer: " + args[0])
+            return
+        }
+        seed = parsed[1]
+    }
+    print("games-meta demo seed " + seed)
+    print("kinds (MuseRunner shape, 3 kinds): " + join_ints(gm_rng_kinds(seed, 16, 3)))
+    print("spawn pattern (3 lanes, 2 kinds, lane/kind pairs): " + join_ints(gm_spawn_pattern(seed, 8, 3, 2)))
+    print("heightmap (seed " + seed + ", 48x10 over 240x160 world):")
+    let chars = " .:-=+*#%@"
+    let y = 0
+    while y < 10 {
+        let line = ""
+        let x = 0
+        while x < 48 {
+            let h = gm_height(x * 5, y * 16, seed)
+            let idx = h * 10 / 10001
+            if idx > 9 { idx = 9 }
+            line = line + str.char_at(chars, idx)
+            x = x + 1
+        }
+        print(line)
+        y = y + 1
+    }
+    print("sample heights: " + gm_height(0, 0, seed) + " " + gm_height(128, 128, seed) + " " + gm_height(512, 256, seed))
+    print("lod world 1024 levels 6 tiles " + gm_lod_tile_count(1024, 6) + " finest_tile " + gm_lod_tile_size(1024, 6, 0) + " coarsest_tile " + gm_lod_tile_size(1024, 6, 5))
+    print("lod level at distance 0/100/1000 (base 64, 6 levels): " + gm_lod_level_for_distance(0, 64, 6) + " " + gm_lod_level_for_distance(100, 64, 6) + " " + gm_lod_level_for_distance(1000, 64, 6))
+    return
+}
