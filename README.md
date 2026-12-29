@@ -11,8 +11,8 @@ each prototyped a piece of this inline; games-meta generalizes
 those proven pieces into one library a host (Android, web,
 terminal) can embed or a game capsule can depend on.
 
-Status: **v0.1.0, local-only prototype.** Not published, no
-registry entry; publishing is a separate gate.
+Status: **v0.1.0 published** (tag `v0.1.0`); registry entry
+proposed in nixpt/capsules#37, awaiting review.
 
 ## Examples
 
@@ -163,7 +163,7 @@ across versions.
 - No state struct: RNG state threading and spawn stride are
   conventions the caller must honor (deliberate, matching
   LaneRunner's flat-int host marshaling).
-- Local-only prototype: not in the capsules registry, no
-  published tag, API may still move before a publish gate.
+- v0.1.0: API may still move before 1.0; registry entry is
+  proposed in nixpt/capsules#37 and not yet merged.
 
 License: MIT OR Apache-2.0.
